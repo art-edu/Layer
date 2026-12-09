@@ -13,6 +13,22 @@ import {
 import { classifyProjectLogMinutes } from './utils/projectCalc';
 import { exportEntriesToCSV } from './utils/exportUtils';
 import { DayType, ProjectStatus, WorkPeriod } from './types';
+import { isSupabaseConfigured } from './lib/supabase';
+import {
+  EmployeeProfile,
+  syncCreateEmployee,
+  syncDeleteAdjustment,
+  syncDeleteEntry,
+  syncDeleteProject,
+  syncDeleteProjectLog,
+  syncFetchEmployees,
+  syncLoadProfileData,
+  syncSaveAdjustment,
+  syncSaveEntry,
+  syncSaveProject,
+  syncSaveProjectLog,
+  syncSaveSettings,
+} from './services/layerSync';
 
 type Tab =
   | 'dashboard'
@@ -22,24 +38,12 @@ type Tab =
   | 'reports'
   | 'settings';
 
-interface EmployeeProfile {
-  id: string;
-  name: string;
-  role: string;
-}
-
 interface ProfileMetrics {
   balanceMinutes: number;
   earnedMinutes: number;
   usedMinutes: number;
   entriesCount: number;
   dailyMinutes: number;
-  recentMovements: {
-    id: string;
-    date: string;
-    label: string;
-    minutes: number;
-  }[];
 }
 
 const DAYS_LABEL = ['Dom', 'Seg', 'Ter', 'Qua', 'Qui', 'Sex', 'Sáb'];
@@ -78,6 +82,43 @@ function formatShortDate(date: string) {
   return `${parts[2]}/${parts[1]}`;
 }
 
+function formatEntrySchedule(entry: any): {
+  dayName: string;
+  entryTime: string;
+  exitTime: string;
+} {
+  const dayIndex = entry.workDate
+    ? new Date(`${entry.workDate}T12:00:00`).getDay()
+    : -1;
+  const dayName = dayIndex >= 0 ? DAYS_LABEL[dayIndex] : '-';
+
+  const validPeriods = Array.isArray(entry.periods)
+    ? entry.periods.filter((p: any) => p?.start || p?.end)
+    : [];
+
+  if (validPeriods.length === 0) {
+    return {
+      dayName,
+      entryTime: '-',
+      exitTime: '-',
+    };
+  }
+
+  const firstStart = validPeriods[0]?.start || '-';
+  const lastEnd = validPeriods[validPeriods.length - 1]?.end || '-';
+
+  const entryTime =
+    validPeriods.length > 1
+      ? `${firstStart} (+${validPeriods.length - 1})`
+      : firstStart;
+
+  return {
+    dayName,
+    entryTime,
+    exitTime: lastEnd,
+  };
+}
+
 function computeProfileMetrics(
   rawEntries: any[],
   rawAdjustments: any[],
@@ -110,29 +151,6 @@ function computeProfileMetrics(
     rawAdjustments.reduce((acc, item) => acc + (item.minutes || 0), 0) +
     projectEarned;
 
-  const entryMovements = rawEntries
-    .filter((item) => (item.balanceMinutes || 0) !== 0)
-    .map((item) => ({
-      id: `entry-${item.id}`,
-      date: item.workDate || '',
-      label:
-        item.balanceMinutes > 0
-          ? 'Saldo positivo de expediente'
-          : 'Saldo negativo de expediente',
-      minutes: item.balanceMinutes || 0,
-    }));
-
-  const adjMovements = rawAdjustments.map((item) => ({
-    id: `adj-${item.id}`,
-    date: item.date || '',
-    label: item.justification || 'Ajuste de banco',
-    minutes: item.minutes || 0,
-  }));
-
-  const recentMovements = [...entryMovements, ...adjMovements]
-    .sort((a, b) => b.date.localeCompare(a.date))
-    .slice(0, 6);
-
   return {
     balanceMinutes,
     earnedMinutes: entriesEarned + projectEarned + positiveAdjustments,
@@ -142,7 +160,6 @@ function computeProfileMetrics(
       dailyMinutes && dailyMinutes !== 480
         ? dailyMinutes
         : LAYER_DEFAULT_DAILY_MINUTES,
-    recentMovements,
   };
 }
 
@@ -159,20 +176,16 @@ function loadInitialEmployees(): EmployeeProfile[] {
     console.error(error);
   }
 
-  return [
-    {
-      id: 'default-member',
-      name: 'Meu Perfil (Layer)',
-      role: 'Equipe Layer',
-    },
-  ];
+  return [];
 }
 
 function ReportsCharts({
   entries,
+  adjustments,
   dailyGoalMinutes,
 }: {
   entries: any[];
+  adjustments: any[];
   dailyGoalMinutes: number;
 }) {
   const orderedEntries = useMemo(
@@ -180,7 +193,25 @@ function ReportsCharts({
     [entries]
   );
 
-  if (orderedEntries.length === 0) {
+  const timelineEvents = useMemo(() => {
+    const entryEvents = orderedEntries.map((item) => ({
+      id: `entry-${item.id}`,
+      date: item.workDate,
+      delta: item.balanceMinutes || 0,
+    }));
+
+    const adjEvents = adjustments.map((item) => ({
+      id: `adj-${item.id}`,
+      date: item.date,
+      delta: item.minutes || 0,
+    }));
+
+    return [...entryEvents, ...adjEvents].sort((a, b) =>
+      a.date.localeCompare(b.date)
+    );
+  }, [orderedEntries, adjustments]);
+
+  if (orderedEntries.length === 0 && timelineEvents.length === 0) {
     return (
       <section className="panel">
         <div className="panel-heading">
@@ -193,14 +224,14 @@ function ReportsCharts({
     );
   }
 
-  // Gráfico 1: Barras de horas trabalhadas vs meta
   const barWidth = 34;
   const barGap = 18;
-  const chartHeight = 180;
+  const chartHeight = 185;
   const topPad = 20;
   const bottomPad = 32;
-  const leftPad = 44;
+  const leftPad = 46;
   const rightPad = 16;
+  const usableHeight = chartHeight - topPad - bottomPad;
 
   const maxMinutes = Math.max(
     dailyGoalMinutes || 540,
@@ -209,25 +240,22 @@ function ReportsCharts({
   );
 
   const svgBarWidth = Math.max(
-    360,
-    leftPad + rightPad + orderedEntries.length * (barWidth + barGap)
+    340,
+    leftPad + rightPad + Math.max(1, orderedEntries.length) * (barWidth + barGap)
   );
-  const usableHeight = chartHeight - topPad - bottomPad;
 
   const goalY =
     topPad +
     usableHeight -
     (Math.min(dailyGoalMinutes, maxMinutes) / maxMinutes) * usableHeight;
 
-  // Gráfico 2: Evolução acumulada do saldo no período
   let runningBalance = 0;
-  const cumulativePoints = orderedEntries.map((item) => {
-    runningBalance += item.balanceMinutes || 0;
+  const cumulativePoints = timelineEvents.map((ev) => {
+    runningBalance += ev.delta;
     return {
-      id: item.id,
-      date: item.workDate,
+      id: ev.id,
+      date: ev.date,
       balance: runningBalance,
-      dailyBalance: item.balanceMinutes || 0,
     };
   });
 
@@ -236,7 +264,7 @@ function ReportsCharts({
   const spanBal = Math.max(60, maxBal - minBal);
 
   const lineWidth = Math.max(
-    360,
+    340,
     leftPad + rightPad + Math.max(1, cumulativePoints.length - 1) * 56
   );
 
@@ -270,7 +298,6 @@ function ReportsCharts({
       </div>
 
       <div className="form-grid">
-        {/* BARRAS: HORAS TRABALHADAS VS META */}
         <div className="panel" style={{ margin: 0 }}>
           <div className="panel-heading">
             <div>
@@ -287,7 +314,6 @@ function ReportsCharts({
               aria-label="Gráfico de horas trabalhadas por dia"
               style={{ display: 'block', maxWidth: '100%' }}
             >
-              {/* Linha da meta */}
               <line
                 x1={leftPad - 6}
                 y1={goalY}
@@ -297,21 +323,13 @@ function ReportsCharts({
                 strokeWidth="1.5"
                 strokeDasharray="4 4"
               />
-              <text
-                x={4}
-                y={goalY + 4}
-                fontSize="11"
-                fill="#004d7c"
-              >
+              <text x={4} y={goalY + 4} fontSize="11" fill="#004d7c">
                 Meta
               </text>
 
               {orderedEntries.map((entry, index) => {
                 const worked = entry.workedMinutes || 0;
-                const h = Math.max(
-                  2,
-                  (worked / maxMinutes) * usableHeight
-                );
+                const h = Math.max(2, (worked / maxMinutes) * usableHeight);
                 const x = leftPad + index * (barWidth + barGap);
                 const y = topPad + usableHeight - h;
                 const hitGoal = worked >= dailyGoalMinutes;
@@ -342,7 +360,6 @@ function ReportsCharts({
           </div>
         </div>
 
-        {/* LINHA: EVOLUÇÃO DO SALDO NO PERÍODO */}
         <div className="panel" style={{ margin: 0 }}>
           <div className="panel-heading">
             <div>
@@ -351,13 +368,13 @@ function ReportsCharts({
                 Saldo acumulado no intervalo:{' '}
                 <strong
                   className={
-                    cumulativePoints[cumulativePoints.length - 1]?.balance >= 0
+                    (cumulativePoints[cumulativePoints.length - 1]?.balance ?? 0) >= 0
                       ? 'positive'
                       : 'negative'
                   }
                 >
                   {formatSignedMinutes(
-                    cumulativePoints[cumulativePoints.length - 1]?.balance || 0
+                    cumulativePoints[cumulativePoints.length - 1]?.balance ?? 0
                   )}
                 </strong>
               </p>
@@ -372,7 +389,6 @@ function ReportsCharts({
               aria-label="Gráfico de evolução do banco de horas"
               style={{ display: 'block', maxWidth: '100%' }}
             >
-              {/* Linha zero */}
               <line
                 x1={leftPad - 6}
                 y1={zeroY}
@@ -382,7 +398,7 @@ function ReportsCharts({
                 strokeWidth="1"
                 strokeDasharray="3 3"
               />
-              <text x={8} y={zeroY + 4} fontSize="11" fill="#5f6368">
+              <text x={6} y={zeroY + 4} fontSize="11" fill="#5f6368">
                 00:00
               </text>
 
@@ -446,10 +462,10 @@ function LayerTimeWorkspace() {
   } = useTime();
 
   const [employees, setEmployees] = useState<EmployeeProfile[]>(loadInitialEmployees);
+  const [isLoadingProfiles, setIsLoadingProfiles] = useState<boolean>(true);
+  const [isLoadingProfileData, setIsLoadingProfileData] = useState<boolean>(false);
   const [activeEmployeeId, setActiveEmployeeId] = useState<string>(() => {
-    const savedId = localStorage.getItem(ACTIVE_EMPLOYEE_STORAGE_KEY);
-    const list = loadInitialEmployees();
-    return list.some((item) => item.id === savedId) ? (savedId as string) : list[0].id;
+    return localStorage.getItem(ACTIVE_EMPLOYEE_STORAGE_KEY) || '';
   });
 
   const [isProfileEntered, setIsProfileEntered] = useState<boolean>(false);
@@ -459,8 +475,34 @@ function LayerTimeWorkspace() {
     [employees, activeEmployeeId]
   );
 
+  // Busca perfis sincronizados do Supabase ao iniciar
   useEffect(() => {
-    localStorage.setItem(EMPLOYEES_STORAGE_KEY, JSON.stringify(employees));
+    let mounted = true;
+    async function loadProfiles() {
+      setIsLoadingProfiles(true);
+      try {
+        const list = await syncFetchEmployees();
+        if (!mounted) return;
+        setEmployees(list);
+        if (list.length > 0 && !list.some((item) => item.id === activeEmployeeId)) {
+          setActiveEmployeeId(list[0].id);
+        }
+      } catch (err) {
+        console.error(err);
+      } finally {
+        if (mounted) setIsLoadingProfiles(false);
+      }
+    }
+    loadProfiles();
+    return () => {
+      mounted = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (employees.length > 0) {
+      localStorage.setItem(EMPLOYEES_STORAGE_KEY, JSON.stringify(employees));
+    }
   }, [employees]);
 
   useEffect(() => {
@@ -469,6 +511,7 @@ function LayerTimeWorkspace() {
     }
   }, [activeEmployee]);
 
+  // Mantém cache local atualizado enquanto o usuário navega no perfil
   useEffect(() => {
     if (!activeEmployee?.id || !isProfileEntered) return;
     const snapshot = JSON.stringify({
@@ -481,7 +524,7 @@ function LayerTimeWorkspace() {
     localStorage.setItem(getEmployeeSnapshotKey(activeEmployee.id), snapshot);
   }, [activeEmployee, isProfileEntered, entries, adjustments, projects, projectLogs, settings]);
 
-  function handleEnterProfile(targetId: string, destinationTab: Tab = 'dashboard') {
+  async function handleEnterProfile(targetId: string, destinationTab: Tab = 'dashboard') {
     if (!targetId) return;
 
     if (isProfileEntered && activeEmployee?.id && targetId !== activeEmployeeId) {
@@ -495,30 +538,25 @@ function LayerTimeWorkspace() {
       localStorage.setItem(getEmployeeSnapshotKey(activeEmployee.id), currentSnapshot);
     }
 
-    const stored = localStorage.getItem(getEmployeeSnapshotKey(targetId));
-    if (stored) {
-      importBackup(stored);
-    } else if (targetId !== activeEmployeeId) {
-      const freshState = JSON.stringify({
-        entries: [],
-        adjustments: [],
-        projects: [],
-        projectLogs: [],
-        settings: {
-          ...settings,
-          dailyMinutes: LAYER_DEFAULT_DAILY_MINUTES,
-          weeklyMinutes: LAYER_DEFAULT_DAILY_MINUTES * (settings.workDays.length || 5),
-          defaultBreakMinutes: 0,
-        },
-      });
-      importBackup(freshState);
+    setIsLoadingProfileData(true);
+    try {
+      const remoteSnapshot = await syncLoadProfileData(targetId);
+      importBackup(JSON.stringify(remoteSnapshot));
+    } catch (error) {
+      console.error(error);
+      const stored = localStorage.getItem(getEmployeeSnapshotKey(targetId));
+      if (stored) {
+        importBackup(stored);
+      }
+    } finally {
+      setIsLoadingProfileData(false);
     }
 
     setActiveEmployeeId(targetId);
     setIsProfileEntered(true);
     setTab(destinationTab);
     const nextPerson = employees.find((item) => item.id === targetId);
-    setLastActionMsg(`Perfil ativo: ${nextPerson?.name || 'Funcionário'}`);
+    setLastActionMsg(`Perfil ativo: ${nextPerson?.name || 'Integrante'}`);
   }
 
   function handleSwitchProfileScreen() {
@@ -562,7 +600,7 @@ function LayerTimeWorkspace() {
   );
 
   function getEmployeeMetrics(personId: string): ProfileMetrics {
-    if (personId === activeEmployee?.id) {
+    if (personId === activeEmployee?.id && isProfileEntered) {
       return activeProfileMetrics;
     }
 
@@ -593,41 +631,47 @@ function LayerTimeWorkspace() {
   const [selectedMonth, setSelectedMonth] = useState(today.slice(0, 7));
 
   // ---------------------------------
-  // CADASTRO DE PERFIS
+  // CADASTRO DE PERFIS (SUPABASE + LOCAL)
   // ---------------------------------
 
   const [empName, setEmpName] = useState('');
   const [empRole, setEmpRole] = useState('');
+  const [isCreatingProfile, setIsCreatingProfile] = useState(false);
 
-  function handleCreateEmployee(event: React.FormEvent) {
+  async function handleCreateEmployee(event: React.FormEvent) {
     event.preventDefault();
-    if (!empName.trim()) return;
+    if (!empName.trim() || isCreatingProfile) return;
 
-    const newEmployee: EmployeeProfile = {
-      id: crypto.randomUUID(),
-      name: empName.trim(),
-      role: empRole.trim() || 'Integrante Layer',
-    };
+    setIsCreatingProfile(true);
+    try {
+      const newEmployee = await syncCreateEmployee(empName, empRole);
 
-    const initialData = JSON.stringify({
-      entries: [],
-      adjustments: [],
-      projects: [],
-      projectLogs: [],
-      settings: {
-        ...effectiveSettings,
-        dailyMinutes: LAYER_DEFAULT_DAILY_MINUTES,
-        weeklyMinutes: LAYER_DEFAULT_DAILY_MINUTES * (effectiveSettings.workDays.length || 5),
-        defaultBreakMinutes: 0,
-      },
-    });
-    localStorage.setItem(getEmployeeSnapshotKey(newEmployee.id), initialData);
+      const initialData = JSON.stringify({
+        entries: [],
+        adjustments: [],
+        projects: [],
+        projectLogs: [],
+        settings: {
+          ...effectiveSettings,
+          dailyMinutes: LAYER_DEFAULT_DAILY_MINUTES,
+          weeklyMinutes:
+            LAYER_DEFAULT_DAILY_MINUTES * (effectiveSettings.workDays.length || 5),
+          defaultBreakMinutes: 0,
+        },
+      });
+      localStorage.setItem(getEmployeeSnapshotKey(newEmployee.id), initialData);
 
-    setEmployees((prev) => [...prev, newEmployee]);
-    setEmpName('');
-    setEmpRole('');
-    handleEnterProfile(newEmployee.id, 'dashboard');
-    setLastActionMsg(`Perfil de ${newEmployee.name} criado e ativado`);
+      setEmployees((prev) => [...prev, newEmployee]);
+      setEmpName('');
+      setEmpRole('');
+      await handleEnterProfile(newEmployee.id, 'dashboard');
+      setLastActionMsg(`Perfil de ${newEmployee.name} criado e sincronizado`);
+    } catch (error) {
+      console.error(error);
+      alert('Não foi possível criar o perfil. Verifique sua conexão.');
+    } finally {
+      setIsCreatingProfile(false);
+    }
   }
 
   // ---------------------------------
@@ -672,12 +716,13 @@ function LayerTimeWorkspace() {
       0
     );
 
-    const sourceForPeak =
-      monthEntries.length > 0 ? monthEntries : entries;
+    const sourceForPeak = monthEntries.length > 0 ? monthEntries : entries;
 
-    const peakDayEntry = [...sourceForPeak]
-      .filter((item) => (item.workedMinutes || 0) > 0)
-      .sort((a, b) => (b.workedMinutes || 0) - (a.workedMinutes || 0))[0] || null;
+    const peakDayEntry =
+      [...sourceForPeak]
+        .filter((item) => (item.workedMinutes || 0) > 0)
+        .sort((a, b) => (b.workedMinutes || 0) - (a.workedMinutes || 0))[0] ||
+      null;
 
     const monthProjectDays = [...monthProjectLogs].sort((a, b) =>
       b.workDate.localeCompare(a.workDate)
@@ -768,9 +813,7 @@ function LayerTimeWorkspace() {
       return { workedMinutes: 0, inShiftMinutes: 0, additionalMinutes: 0 };
     }
 
-    const dayEntry = entries.find(
-      (item) => item.workDate === workDate
-    );
+    const dayEntry = entries.find((item) => item.workDate === workDate);
 
     return classifyProjectLogMinutes({
       workDate,
@@ -790,7 +833,10 @@ function LayerTimeWorkspace() {
       return;
     }
 
-    if (dayType === 'work' && getMinutes(cleanPeriod.end) <= getMinutes(cleanPeriod.start)) {
+    if (
+      dayType === 'work' &&
+      getMinutes(cleanPeriod.end) <= getMinutes(cleanPeriod.start)
+    ) {
       alert('O horário de saída precisa ser posterior ao horário de chegada.');
       return;
     }
@@ -800,14 +846,30 @@ function LayerTimeWorkspace() {
       return;
     }
 
+    const entryId = crypto.randomUUID();
+    const periodsList = dayType === 'work' ? [cleanPeriod] : [];
+
     try {
       await saveEntry({
-        id: crypto.randomUUID(),
+        id: entryId,
         workDate,
         dayType,
-        periods: dayType === 'work' ? [cleanPeriod] : [],
+        periods: periodsList,
         notes,
       });
+
+      if (activeEmployee?.id) {
+        await syncSaveEntry(activeEmployee.id, {
+          id: entryId,
+          workDate,
+          dayType,
+          periods: periodsList,
+          workedMinutes: liveEntryPreview.workedMinutes,
+          expectedMinutes: liveEntryPreview.expected,
+          balanceMinutes: liveEntryPreview.balance,
+          notes,
+        });
+      }
 
       if (activeProjId && activity.trim() && dayType === 'work') {
         await addProjectLog({
@@ -819,6 +881,22 @@ function LayerTimeWorkspace() {
           activityDescription: activity.trim(),
           notes: projectNotes,
         });
+
+        if (activeEmployee?.id) {
+          await syncSaveProjectLog(activeEmployee.id, {
+            id: crypto.randomUUID(),
+            projectId: activeProjId,
+            workDate,
+            startTime: cleanPeriod.start,
+            endTime: cleanPeriod.end,
+            breakMinutes: 0,
+            workedMinutes: liveProjectPreview.workedMinutes,
+            inShiftMinutes: liveProjectPreview.inShiftMinutes,
+            additionalMinutes: liveProjectPreview.additionalMinutes,
+            activityDescription: activity.trim(),
+            notes: projectNotes,
+          });
+        }
       }
 
       setLastActionMsg(
@@ -856,7 +934,9 @@ function LayerTimeWorkspace() {
 
   const minutesToDeduct = useMemo(() => {
     if (useBankMode === 'days') {
-      return Math.max(1, Number(useBankDays) || 1) * effectiveSettings.dailyMinutes;
+      return (
+        Math.max(1, Number(useBankDays) || 1) * effectiveSettings.dailyMinutes
+      );
     }
     return getMinutes(useBankHours);
   }, [useBankMode, useBankDays, useBankHours, effectiveSettings.dailyMinutes]);
@@ -876,6 +956,15 @@ function LayerTimeWorkspace() {
 
     await addManualAdjustment(useBankStartDate, -minutesToDeduct, label);
 
+    if (activeEmployee?.id) {
+      await syncSaveAdjustment(activeEmployee.id, {
+        id: crypto.randomUUID(),
+        date: useBankStartDate,
+        minutes: -minutesToDeduct,
+        justification: label,
+      });
+    }
+
     setUseBankReason('');
     setLastActionMsg(`Retirada de ${formatDuration(minutesToDeduct)} registrada`);
   }
@@ -888,24 +977,28 @@ function LayerTimeWorkspace() {
   const [projDesc, setProjDesc] = useState('');
   const [projStart, setProjStart] = useState(today);
   const [projEnd, setProjEnd] = useState('');
-  const [projStatus, setProjStatus] =
-    useState<ProjectStatus>('Em andamento');
+  const [projStatus, setProjStatus] = useState<ProjectStatus>('Em andamento');
 
-  function handleCreateProject(event: React.FormEvent) {
+  async function handleCreateProject(event: React.FormEvent) {
     event.preventDefault();
 
     if (!projName.trim()) return;
 
     const id = crypto.randomUUID();
-
-    saveProject({
+    const projectPayload = {
       id,
       name: projName.trim(),
       description: projDesc,
       startDate: projStart,
       endDate: projEnd || undefined,
       status: projStatus,
-    });
+    };
+
+    saveProject(projectPayload);
+
+    if (activeEmployee?.id) {
+      await syncSaveProject(activeEmployee.id, projectPayload);
+    }
 
     setSelectedProjId(id);
     setProjName('');
@@ -933,11 +1026,18 @@ function LayerTimeWorkspace() {
       return;
     }
 
-    await addManualAdjustment(
-      adjDate,
-      adjSign === '+' ? minutes : -minutes,
-      adjReason.trim()
-    );
+    const signedMinutes = adjSign === '+' ? minutes : -minutes;
+
+    await addManualAdjustment(adjDate, signedMinutes, adjReason.trim());
+
+    if (activeEmployee?.id) {
+      await syncSaveAdjustment(activeEmployee.id, {
+        id: crypto.randomUUID(),
+        date: adjDate,
+        minutes: signedMinutes,
+        justification: adjReason.trim(),
+      });
+    }
 
     setAdjReason('');
     setLastActionMsg('Ajuste realizado');
@@ -976,14 +1076,20 @@ function LayerTimeWorkspace() {
 
     const [hours, minutes] = cfgDaily.split(':').map(Number);
 
-    await updateSettings({
+    const nextSettings = {
       dailyMinutes: hours * 60 + minutes,
       weeklyMinutes: Number(cfgWeekly) * 60,
       defaultStartTime: effectiveSettings.defaultStartTime,
       defaultBreakMinutes: 0,
       workDays: cfgDays,
       toleranceMinutes: Number(cfgTol),
-    });
+    };
+
+    await updateSettings(nextSettings);
+
+    if (activeEmployee?.id) {
+      await syncSaveSettings(activeEmployee.id, nextSettings);
+    }
 
     setLastActionMsg('Configurações salvas');
   }
@@ -992,22 +1098,15 @@ function LayerTimeWorkspace() {
   // RELATÓRIOS
   // ---------------------------------
 
-  const [repStart, setRepStart] = useState(
-    today.slice(0, 7) + '-01'
-  );
-
+  const [repStart, setRepStart] = useState(today.slice(0, 7) + '-01');
   const [repEnd, setRepEnd] = useState(today);
 
   const filteredEntries = entries.filter(
-    (item) =>
-      item.workDate >= repStart &&
-      item.workDate <= repEnd
+    (item) => item.workDate >= repStart && item.workDate <= repEnd
   );
 
   const filteredProjectLogs = projectLogs.filter(
-    (item) =>
-      item.workDate >= repStart &&
-      item.workDate <= repEnd
+    (item) => item.workDate >= repStart && item.workDate <= repEnd
   );
 
   // ---------------------------------
@@ -1020,12 +1119,25 @@ function LayerTimeWorkspace() {
         <div className="main-area">
           <main className="content">
             <section className="welcome-row">
-              <div style={{ display: 'flex', alignItems: 'center', gap: '14px', flexWrap: 'wrap' }}>
+              <div
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  gap: '14px',
+                  flexWrap: 'wrap',
+                }}
+              >
                 <div className="brand-badge">LT</div>
                 <div>
-                  <span className="eyebrow">LAYER TIME • CONTROLE DE JORNADA (9H)</span>
+                  <span className="eyebrow">
+                    LAYER TIME • CONTROLE DE JORNADA (9H){' '}
+                    {isSupabaseConfigured ? '• NUVEM ATIVA' : ''}
+                  </span>
                   <h1>Quem está acessando?</h1>
-                  <p>Escolha seu perfil para ver seu resumo de horas, lançar expediente ou tirar banco.</p>
+                  <p>
+                    Escolha seu perfil para ver seu resumo de horas, lançar
+                    expediente ou tirar banco.
+                  </p>
                 </div>
               </div>
             </section>
@@ -1034,86 +1146,113 @@ function LayerTimeWorkspace() {
               <div className="panel-heading">
                 <div>
                   <h3>Selecione seu perfil</h3>
-                  <p>Toque em um perfil abaixo para entrar no sistema.</p>
+                  <p>
+                    {isLoadingProfiles
+                      ? 'Carregando perfis sincronizados...'
+                      : isLoadingProfileData
+                      ? 'Sincronizando dados do perfil...'
+                      : 'Toque em um perfil abaixo para entrar no sistema.'}
+                  </p>
                 </div>
               </div>
 
-              <div className="project-list">
-                {employees.map((person) => {
-                  const metrics = getEmployeeMetrics(person.id);
+              {employees.length === 0 && !isLoadingProfiles ? (
+                <div className="empty-state">
+                  <strong>Nenhum perfil encontrado ainda</strong>
+                  <p>Crie seu perfil abaixo para começar e sincronizar entre computador e celular.</p>
+                </div>
+              ) : (
+                <div className="project-list">
+                  {employees.map((person) => {
+                    const metrics = getEmployeeMetrics(person.id);
 
-                  return (
-                    <article className="project-card" key={person.id}>
-                      <div className="project-card-top">
-                        <div>
-                          <h3>{person.name}</h3>
-                          <p>{person.role}</p>
+                    return (
+                      <article className="project-card" key={person.id}>
+                        <div className="project-card-top">
+                          <div>
+                            <h3>{person.name}</h3>
+                            <p>{person.role}</p>
+                          </div>
+
+                          <span className="badge badge-primary">Meta 9h</span>
                         </div>
 
-                        <span className="badge badge-primary">Meta 9h</span>
-                      </div>
+                        <div className="project-metrics">
+                          <div>
+                            <span>Banco de horas</span>
+                            <strong
+                              className={
+                                metrics.balanceMinutes >= 0
+                                  ? 'positive'
+                                  : 'negative'
+                              }
+                            >
+                              {formatSignedMinutes(metrics.balanceMinutes)}
+                            </strong>
+                          </div>
 
-                      <div className="project-metrics">
-                        <div>
-                          <span>Banco de horas</span>
-                          <strong
-                            className={
-                              metrics.balanceMinutes >= 0 ? 'positive' : 'negative'
+                          <div>
+                            <span>Dias equivalentes</span>
+                            <strong>
+                              {metrics.dailyMinutes > 0
+                                ? (
+                                    Math.max(0, metrics.balanceMinutes) /
+                                    metrics.dailyMinutes
+                                  ).toFixed(1)
+                                : '0'}{' '}
+                              dia(s)
+                            </strong>
+                          </div>
+
+                          <div>
+                            <span>Registros</span>
+                            <strong>{metrics.entriesCount}</strong>
+                          </div>
+                        </div>
+
+                        <div
+                          className="project-card-footer"
+                          style={{ flexWrap: 'wrap', gap: '8px' }}
+                        >
+                          <button
+                            type="button"
+                            className="btn btn-primary"
+                            disabled={isLoadingProfileData}
+                            style={{ touchAction: 'manipulation' }}
+                            onClick={() =>
+                              handleEnterProfile(person.id, 'dashboard')
                             }
                           >
-                            {formatSignedMinutes(metrics.balanceMinutes)}
-                          </strong>
+                            Entrar no perfil
+                          </button>
+
+                          <button
+                            type="button"
+                            className="btn btn-light btn-small"
+                            disabled={isLoadingProfileData}
+                            style={{ touchAction: 'manipulation' }}
+                            onClick={() =>
+                              handleEnterProfile(person.id, 'register')
+                            }
+                          >
+                            + Lançar horas direto
+                          </button>
                         </div>
-
-                        <div>
-                          <span>Dias equivalentes</span>
-                          <strong>
-                            {metrics.dailyMinutes > 0
-                              ? (
-                                  Math.max(0, metrics.balanceMinutes) /
-                                  metrics.dailyMinutes
-                                ).toFixed(1)
-                              : '0'}{' '}
-                            dia(s)
-                          </strong>
-                        </div>
-
-                        <div>
-                          <span>Registros</span>
-                          <strong>{metrics.entriesCount}</strong>
-                        </div>
-                      </div>
-
-                      <div className="project-card-footer" style={{ flexWrap: 'wrap', gap: '8px' }}>
-                        <button
-                          type="button"
-                          className="btn btn-primary"
-                          style={{ touchAction: 'manipulation' }}
-                          onClick={() => handleEnterProfile(person.id, 'dashboard')}
-                        >
-                          Entrar no perfil
-                        </button>
-
-                        <button
-                          type="button"
-                          className="btn btn-light btn-small"
-                          style={{ touchAction: 'manipulation' }}
-                          onClick={() => handleEnterProfile(person.id, 'register')}
-                        >
-                          + Lançar horas direto
-                        </button>
-                      </div>
-                    </article>
-                  );
-                })}
-              </div>
+                      </article>
+                    );
+                  })}
+                </div>
+              )}
             </section>
 
             <section className="panel">
               <div className="panel-heading">
                 <div>
                   <h3>Primeiro acesso? Criar novo perfil</h3>
-                  <p>Cadastre seu nome para iniciar seu controle individual de 9h e banco de horas.</p>
+                  <p>
+                    Cadastre seu nome para iniciar seu controle individual de 9h e
+                    banco de horas.
+                  </p>
                 </div>
               </div>
 
@@ -1141,8 +1280,15 @@ function LayerTimeWorkspace() {
                   </div>
                 </div>
 
-                <button type="submit" className="btn btn-primary" style={{ touchAction: 'manipulation' }}>
-                  + Criar perfil e entrar
+                <button
+                  type="submit"
+                  className="btn btn-primary"
+                  disabled={isCreatingProfile}
+                  style={{ touchAction: 'manipulation' }}
+                >
+                  {isCreatingProfile
+                    ? 'Criando perfil...'
+                    : '+ Criar perfil e entrar'}
                 </button>
               </form>
             </section>
@@ -1201,7 +1347,9 @@ function LayerTimeWorkspace() {
       <div className="main-area">
         <header className="topbar">
           <div>
-            <span className="eyebrow">LAYER TIME • {activeEmployee?.name.toUpperCase()}</span>
+            <span className="eyebrow">
+              LAYER TIME • {activeEmployee?.name.toUpperCase()}
+            </span>
             <h2>{menu.find((item) => item.id === tab)?.label}</h2>
           </div>
 
@@ -1235,10 +1383,13 @@ function LayerTimeWorkspace() {
             <>
               <section className="welcome-row">
                 <div>
-                  <span className="eyebrow">RESUMO DO PERFIL • {activeEmployee?.name.toUpperCase()}</span>
+                  <span className="eyebrow">
+                    RESUMO DO PERFIL • {activeEmployee?.name.toUpperCase()}
+                  </span>
                   <h1>Olá, {activeEmployee?.name}</h1>
                   <p>
-                    {activeEmployee?.role} • Meta diária de 9h trabalhadas, sem horário fixo.
+                    {activeEmployee?.role} • Meta diária de 9h trabalhadas, sem
+                    horário fixo.
                   </p>
                 </div>
 
@@ -1307,7 +1458,9 @@ function LayerTimeWorkspace() {
                 <div className="stat-card">
                   <span className="stat-label">Horas em projetos</span>
                   <strong>{formatDuration(summary.projectTotal)}</strong>
-                  <small>{summary.monthProjectDays.length} dia(s) em projetos no mês</small>
+                  <small>
+                    {summary.monthProjectDays.length} dia(s) em projetos no mês
+                  </small>
                 </div>
               </section>
 
@@ -1322,9 +1475,7 @@ function LayerTimeWorkspace() {
                     type="month"
                     style={{ fontSize: '16px' }}
                     value={selectedMonth}
-                    onChange={(event) =>
-                      setSelectedMonth(event.target.value)
-                    }
+                    onChange={(event) => setSelectedMonth(event.target.value)}
                   />
                 </div>
 
@@ -1365,7 +1516,10 @@ function LayerTimeWorkspace() {
                 <div className="panel-heading">
                   <div>
                     <h3>Dias trabalhados nos projetos</h3>
-                    <p>Registros de trabalho em projetos na competência selecionada.</p>
+                    <p>
+                      Registros de trabalho em projetos na competência
+                      selecionada.
+                    </p>
                   </div>
 
                   <button
@@ -1380,7 +1534,10 @@ function LayerTimeWorkspace() {
                 {summary.monthProjectDays.length === 0 ? (
                   <div className="empty-state">
                     <strong>Nenhum dia de projeto neste mês</strong>
-                    <p>Vincule um projeto ao lançar suas horas para acompanhar os dias aqui.</p>
+                    <p>
+                      Vincule um projeto ao lançar suas horas para acompanhar os
+                      dias aqui.
+                    </p>
                   </div>
                 ) : (
                   <div className="table-wrapper" style={{ overflowX: 'auto' }}>
@@ -1459,9 +1616,7 @@ function LayerTimeWorkspace() {
 
                       <tbody>
                         {[...entries]
-                          .sort((a, b) =>
-                            b.workDate.localeCompare(a.workDate)
-                          )
+                          .sort((a, b) => b.workDate.localeCompare(a.workDate))
                           .slice(0, 6)
                           .map((entry) => (
                             <tr key={entry.id}>
@@ -1493,15 +1648,21 @@ function LayerTimeWorkspace() {
           {tab === 'register' && (
             <>
               <section className="page-intro">
-                <span className="eyebrow">NOVO REGISTRO • {activeEmployee?.name.toUpperCase()}</span>
+                <span className="eyebrow">
+                  NOVO REGISTRO • {activeEmployee?.name.toUpperCase()}
+                </span>
                 <h1>Registrar expediente</h1>
                 <p>
-                  Lançando no perfil de <strong>{activeEmployee?.name}</strong> — informe chegada e saída (meta de{' '}
+                  Lançando no perfil de <strong>{activeEmployee?.name}</strong> —
+                  informe chegada e saída (meta de{' '}
                   {formatDuration(effectiveSettings.dailyMinutes)}).
                 </p>
               </section>
 
-              <form className="panel register-panel" onSubmit={handleSaveDailyWork}>
+              <form
+                className="panel register-panel"
+                onSubmit={handleSaveDailyWork}
+              >
                 <div className="form-section-title">
                   <span className="step-number">1</span>
                   <div>
@@ -1754,7 +1915,11 @@ function LayerTimeWorkspace() {
                 </div>
 
                 <div className="form-actions">
-                  <button type="button" className="btn btn-light" onClick={() => setTab('dashboard')}>
+                  <button
+                    type="button"
+                    className="btn btn-light"
+                    onClick={() => setTab('dashboard')}
+                  >
                     Cancelar
                   </button>
 
@@ -1770,23 +1935,33 @@ function LayerTimeWorkspace() {
           {tab === 'timebank' && (
             <>
               <section className="page-intro">
-                <span className="eyebrow">COMPENSAÇÃO E VIAGENS • {activeEmployee?.name.toUpperCase()}</span>
+                <span className="eyebrow">
+                  COMPENSAÇÃO E VIAGENS • {activeEmployee?.name.toUpperCase()}
+                </span>
                 <h1>Tirar banco de horas</h1>
                 <p>
-                  Use suas horas acumuladas para folgas, viagens ou saídas antecipadas e acompanhe quanto ainda sobra.
+                  Use suas horas acumuladas para folgas, viagens ou saídas
+                  antecipadas e acompanhe quanto ainda sobra.
                 </p>
               </section>
 
               <section className="stats-grid">
                 <div className="stat-card highlight">
                   <span className="stat-label">Saldo disponível</span>
-                  <strong className={summary.totalBalance >= 0 ? 'positive' : 'negative'}>
+                  <strong
+                    className={
+                      summary.totalBalance >= 0 ? 'positive' : 'negative'
+                    }
+                  >
                     {formatSignedMinutes(summary.totalBalance)}
                   </strong>
                   <small>
                     Equivale a{' '}
                     {effectiveSettings.dailyMinutes > 0
-                      ? (Math.max(0, summary.totalBalance) / effectiveSettings.dailyMinutes).toFixed(1)
+                      ? (
+                          Math.max(0, summary.totalBalance) /
+                          effectiveSettings.dailyMinutes
+                        ).toFixed(1)
                       : '0'}{' '}
                     dia(s) de {formatDuration(effectiveSettings.dailyMinutes)}
                   </small>
@@ -1794,7 +1969,9 @@ function LayerTimeWorkspace() {
 
                 <div className="stat-card">
                   <span className="stat-label">Valor desta retirada</span>
-                  <strong className="negative">-{formatDuration(minutesToDeduct)}</strong>
+                  <strong className="negative">
+                    -{formatDuration(minutesToDeduct)}
+                  </strong>
                   <small>
                     {useBankMode === 'days'
                       ? `${useBankDays} dia(s) x ${formatDuration(effectiveSettings.dailyMinutes)}`
@@ -1806,10 +1983,14 @@ function LayerTimeWorkspace() {
                   <span className="stat-label">Saldo após retirada</span>
                   <strong
                     className={
-                      summary.totalBalance - minutesToDeduct >= 0 ? 'positive' : 'negative'
+                      summary.totalBalance - minutesToDeduct >= 0
+                        ? 'positive'
+                        : 'negative'
                     }
                   >
-                    {formatSignedMinutes(summary.totalBalance - minutesToDeduct)}
+                    {formatSignedMinutes(
+                      summary.totalBalance - minutesToDeduct
+                    )}
                   </strong>
                   <small>Previsão atualizada</small>
                 </div>
@@ -1819,7 +2000,10 @@ function LayerTimeWorkspace() {
                 <div className="panel-heading">
                   <div>
                     <h3>Registrar retirada de banco</h3>
-                    <p>Escolha se você vai tirar dias inteiros (ex.: viagem) ou algumas horas.</p>
+                    <p>
+                      Escolha se você vai tirar dias inteiros (ex.: viagem) ou
+                      algumas horas.
+                    </p>
                   </div>
                 </div>
 
@@ -1834,8 +2018,12 @@ function LayerTimeWorkspace() {
                           setUseBankMode(event.target.value as 'days' | 'hours')
                         }
                       >
-                        <option value="days">Dias inteiros (ex.: viagem / folga)</option>
-                        <option value="hours">Horas avulsas (ex.: sair mais cedo)</option>
+                        <option value="days">
+                          Dias inteiros (ex.: viagem / folga)
+                        </option>
+                        <option value="hours">
+                          Horas avulsas (ex.: sair mais cedo)
+                        </option>
                       </select>
                     </div>
 
@@ -1846,7 +2034,9 @@ function LayerTimeWorkspace() {
                         required
                         style={{ fontSize: '16px' }}
                         value={useBankStartDate}
-                        onChange={(event) => setUseBankStartDate(event.target.value)}
+                        onChange={(event) =>
+                          setUseBankStartDate(event.target.value)
+                        }
                       />
                     </div>
 
@@ -1859,7 +2049,9 @@ function LayerTimeWorkspace() {
                           required
                           style={{ fontSize: '16px' }}
                           value={useBankDays}
-                          onChange={(event) => setUseBankDays(Number(event.target.value))}
+                          onChange={(event) =>
+                            setUseBankDays(Number(event.target.value))
+                          }
                         />
                       </div>
                     ) : (
@@ -1870,14 +2062,18 @@ function LayerTimeWorkspace() {
                           required
                           style={{ fontSize: '16px' }}
                           value={useBankHours}
-                          onChange={(event) => setUseBankHours(event.target.value)}
+                          onChange={(event) =>
+                            setUseBankHours(event.target.value)
+                          }
                         />
                       </div>
                     )}
                   </div>
 
                   <div className="field">
-                    <label>Como você tirou esse banco? (motivo / destino)</label>
+                    <label>
+                      Como você tirou esse banco? (motivo / destino)
+                    </label>
                     <input
                       type="text"
                       required
@@ -1900,14 +2096,19 @@ function LayerTimeWorkspace() {
                 <div className="panel-heading">
                   <div>
                     <h3>Histórico de retiradas e compensações</h3>
-                    <p>Registros de quando você utilizou seu banco de horas.</p>
+                    <p>
+                      Registros de quando você utilizou seu banco de horas.
+                    </p>
                   </div>
                 </div>
 
                 {adjustments.filter((item) => item.minutes < 0).length === 0 ? (
                   <div className="empty-state">
                     <strong>Nenhuma retirada registrada ainda</strong>
-                    <p>Quando você usar horas ou dias do seu banco, eles aparecerão aqui.</p>
+                    <p>
+                      Quando você usar horas ou dias do seu banco, eles
+                      aparecerão aqui.
+                    </p>
                   </div>
                 ) : (
                   <div className="adjustment-list">
@@ -1927,10 +2128,17 @@ function LayerTimeWorkspace() {
 
                           <button
                             className="text-button danger-text"
-                            onClick={() => {
-                              if (window.confirm('Deseja cancelar e estornar esta retirada?')) {
+                            onClick={async () => {
+                              if (
+                                window.confirm(
+                                  'Deseja cancelar e estornar esta retirada?'
+                                )
+                              ) {
                                 deleteAdjustment(item.id);
-                                setLastActionMsg('Retirada estornada para o banco');
+                                await syncDeleteAdjustment(item.id);
+                                setLastActionMsg(
+                                  'Retirada estornada para o banco'
+                                );
                               }
                             }}
                           >
@@ -1948,9 +2156,13 @@ function LayerTimeWorkspace() {
           {tab === 'projects' && (
             <>
               <section className="page-intro">
-                <span className="eyebrow">ACOMPANHAMENTO • {activeEmployee?.name.toUpperCase()}</span>
+                <span className="eyebrow">
+                  ACOMPANHAMENTO • {activeEmployee?.name.toUpperCase()}
+                </span>
                 <h1>Seus projetos</h1>
-                <p>Organize os projetos e acompanhe o tempo dedicado a cada um.</p>
+                <p>
+                  Organize os projetos e acompanhe o tempo dedicado a cada um.
+                </p>
               </section>
 
               <section className="project-summary">
@@ -2122,13 +2334,14 @@ function LayerTimeWorkspace() {
 
                             <button
                               className="btn btn-danger btn-small"
-                              onClick={() => {
+                              onClick={async () => {
                                 if (
                                   window.confirm(
                                     `Deseja excluir o projeto "${project.name}"?`
                                   )
                                 ) {
                                   deleteProject(project.id);
+                                  await syncDeleteProject(project.id);
                                 }
                               }}
                             >
@@ -2157,9 +2370,7 @@ function LayerTimeWorkspace() {
                 ) : (
                   <div className="activity-list">
                     {[...projectLogs]
-                      .sort((a, b) =>
-                        b.workDate.localeCompare(a.workDate)
-                      )
+                      .sort((a, b) => b.workDate.localeCompare(a.workDate))
                       .slice(0, 10)
                       .map((log) => (
                         <div className="activity-item" key={log.id}>
@@ -2169,9 +2380,8 @@ function LayerTimeWorkspace() {
 
                           <div className="activity-description">
                             <strong>
-                              {projects.find(
-                                (p) => p.id === log.projectId
-                              )?.name || 'Projeto removido'}
+                              {projects.find((p) => p.id === log.projectId)
+                                ?.name || 'Projeto removido'}
                             </strong>
                             <span>{log.activityDescription}</span>
                             <small>
@@ -2183,11 +2393,12 @@ function LayerTimeWorkspace() {
                             {formatDuration(log.workedMinutes)}
                             <button
                               className="text-button danger-text"
-                              onClick={() => {
+                              onClick={async () => {
                                 if (
                                   window.confirm('Excluir este apontamento?')
                                 ) {
                                   deleteProjectLog(log.id);
+                                  await syncDeleteProjectLog(log.id);
                                 }
                               }}
                             >
@@ -2202,13 +2413,18 @@ function LayerTimeWorkspace() {
             </>
           )}
 
-          {/* RELATÓRIOS + GRÁFICOS */}
+          {/* RELATÓRIOS + GRÁFICOS + DIA/ENTRADA/SAÍDA */}
           {tab === 'reports' && (
             <>
               <section className="page-intro">
-                <span className="eyebrow">CONSULTAS • {activeEmployee?.name.toUpperCase()}</span>
+                <span className="eyebrow">
+                  CONSULTAS • {activeEmployee?.name.toUpperCase()}
+                </span>
                 <h1>Relatórios</h1>
-                <p>Consulte seus lançamentos, gráficos e atividades por período.</p>
+                <p>
+                  Consulte seus lançamentos, horários de entrada/saída, gráficos
+                  e atividades por período.
+                </p>
               </section>
 
               <section className="panel">
@@ -2260,6 +2476,9 @@ function LayerTimeWorkspace() {
 
               <ReportsCharts
                 entries={filteredEntries}
+                adjustments={adjustments.filter(
+                  (item) => item.date >= repStart && item.date <= repEnd
+                )}
                 dailyGoalMinutes={effectiveSettings.dailyMinutes}
               />
 
@@ -2276,6 +2495,9 @@ function LayerTimeWorkspace() {
                     <thead>
                       <tr>
                         <th>Data</th>
+                        <th>Dia</th>
+                        <th>Entrada</th>
+                        <th>Saída</th>
                         <th>Trabalhado</th>
                         <th>Previsto</th>
                         <th>Saldo</th>
@@ -2285,43 +2507,51 @@ function LayerTimeWorkspace() {
                     </thead>
 
                     <tbody>
-                      {filteredEntries.map((entry) => (
-                        <tr key={entry.id}>
-                          <td>{formatDate(entry.workDate)}</td>
-                          <td>{formatDuration(entry.workedMinutes)}</td>
-                          <td>{formatDuration(entry.expectedMinutes)}</td>
-                          <td>
-                            <span
-                              className={
-                                entry.balanceMinutes >= 0
-                                  ? 'badge badge-positive'
-                                  : 'badge badge-negative'
-                              }
-                            >
-                              {formatSignedMinutes(entry.balanceMinutes)}
-                            </span>
-                          </td>
-                          <td>{entry.notes || '-'}</td>
-                          <td>
-                            <button
-                              className="text-button danger-text"
-                              onClick={() => {
-                                if (
-                                  window.confirm('Excluir este registro?')
-                                ) {
-                                  deleteEntry(entry.id);
+                      {filteredEntries.map((entry) => {
+                        const schedule = formatEntrySchedule(entry);
+
+                        return (
+                          <tr key={entry.id}>
+                            <td>{formatDate(entry.workDate)}</td>
+                            <td>{schedule.dayName}</td>
+                            <td>{schedule.entryTime}</td>
+                            <td>{schedule.exitTime}</td>
+                            <td>{formatDuration(entry.workedMinutes)}</td>
+                            <td>{formatDuration(entry.expectedMinutes)}</td>
+                            <td>
+                              <span
+                                className={
+                                  entry.balanceMinutes >= 0
+                                    ? 'badge badge-positive'
+                                    : 'badge badge-negative'
                                 }
-                              }}
-                            >
-                              Excluir
-                            </button>
-                          </td>
-                        </tr>
-                      ))}
+                              >
+                                {formatSignedMinutes(entry.balanceMinutes)}
+                              </span>
+                            </td>
+                            <td>{entry.notes || '-'}</td>
+                            <td>
+                              <button
+                                className="text-button danger-text"
+                                onClick={async () => {
+                                  if (
+                                    window.confirm('Excluir este registro?')
+                                  ) {
+                                    deleteEntry(entry.id);
+                                    await syncDeleteEntry(entry.id);
+                                  }
+                                }}
+                              >
+                                Excluir
+                              </button>
+                            </td>
+                          </tr>
+                        );
+                      })}
 
                       {filteredEntries.length === 0 && (
                         <tr>
-                          <td colSpan={6}>Nenhum registro nesse período.</td>
+                          <td colSpan={9}>Nenhum registro nesse período.</td>
                         </tr>
                       )}
                     </tbody>
@@ -2354,9 +2584,8 @@ function LayerTimeWorkspace() {
                         <tr key={log.id}>
                           <td>{formatDate(log.workDate)}</td>
                           <td>
-                            {projects.find(
-                              (p) => p.id === log.projectId
-                            )?.name || '-'}
+                            {projects.find((p) => p.id === log.projectId)
+                              ?.name || '-'}
                           </td>
                           <td>{log.activityDescription}</td>
                           <td>{formatDuration(log.workedMinutes)}</td>
@@ -2384,7 +2613,9 @@ function LayerTimeWorkspace() {
           {tab === 'settings' && (
             <>
               <section className="page-intro">
-                <span className="eyebrow">PREFERÊNCIAS • {activeEmployee?.name.toUpperCase()}</span>
+                <span className="eyebrow">
+                  PREFERÊNCIAS • {activeEmployee?.name.toUpperCase()}
+                </span>
                 <h1>Configurações</h1>
                 <p>Defina sua meta diária de horas e gerencie seu banco.</p>
               </section>
@@ -2393,7 +2624,10 @@ function LayerTimeWorkspace() {
                 <div className="panel-heading">
                   <div>
                     <h3>Meta de jornada</h3>
-                    <p>Sem horário fixo — apenas o total de horas que precisa cumprir por dia.</p>
+                    <p>
+                      Sem horário fixo — apenas o total de horas que precisa
+                      cumprir por dia.
+                    </p>
                   </div>
                 </div>
 
@@ -2548,7 +2782,10 @@ function LayerTimeWorkspace() {
 
                         <button
                           className="text-button danger-text"
-                          onClick={() => deleteAdjustment(item.id)}
+                          onClick={async () => {
+                            deleteAdjustment(item.id);
+                            await syncDeleteAdjustment(item.id);
+                          }}
                         >
                           Excluir
                         </button>
