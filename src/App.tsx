@@ -20,7 +20,6 @@ type Tab =
   | 'timebank'
   | 'projects'
   | 'reports'
-  | 'employees'
   | 'settings';
 
 interface EmployeeProfile {
@@ -70,6 +69,13 @@ function getMinutes(time: string) {
 function formatDate(date: string) {
   if (!date) return '-';
   return date.split('-').reverse().join('/');
+}
+
+function formatShortDate(date: string) {
+  if (!date) return '-';
+  const parts = date.split('-');
+  if (parts.length !== 3) return date;
+  return `${parts[2]}/${parts[1]}`;
 }
 
 function computeProfileMetrics(
@@ -160,6 +166,263 @@ function loadInitialEmployees(): EmployeeProfile[] {
       role: 'Equipe Layer',
     },
   ];
+}
+
+function ReportsCharts({
+  entries,
+  dailyGoalMinutes,
+}: {
+  entries: any[];
+  dailyGoalMinutes: number;
+}) {
+  const orderedEntries = useMemo(
+    () => [...entries].sort((a, b) => a.workDate.localeCompare(b.workDate)),
+    [entries]
+  );
+
+  if (orderedEntries.length === 0) {
+    return (
+      <section className="panel">
+        <div className="panel-heading">
+          <div>
+            <h3>Gráficos do período</h3>
+            <p>Nenhum registro no intervalo selecionado para gerar gráficos.</p>
+          </div>
+        </div>
+      </section>
+    );
+  }
+
+  // Gráfico 1: Barras de horas trabalhadas vs meta
+  const barWidth = 34;
+  const barGap = 18;
+  const chartHeight = 180;
+  const topPad = 20;
+  const bottomPad = 32;
+  const leftPad = 44;
+  const rightPad = 16;
+
+  const maxMinutes = Math.max(
+    dailyGoalMinutes || 540,
+    ...orderedEntries.map((e) => e.workedMinutes || 0),
+    60
+  );
+
+  const svgBarWidth = Math.max(
+    360,
+    leftPad + rightPad + orderedEntries.length * (barWidth + barGap)
+  );
+  const usableHeight = chartHeight - topPad - bottomPad;
+
+  const goalY =
+    topPad +
+    usableHeight -
+    (Math.min(dailyGoalMinutes, maxMinutes) / maxMinutes) * usableHeight;
+
+  // Gráfico 2: Evolução acumulada do saldo no período
+  let runningBalance = 0;
+  const cumulativePoints = orderedEntries.map((item) => {
+    runningBalance += item.balanceMinutes || 0;
+    return {
+      id: item.id,
+      date: item.workDate,
+      balance: runningBalance,
+      dailyBalance: item.balanceMinutes || 0,
+    };
+  });
+
+  const minBal = Math.min(0, ...cumulativePoints.map((p) => p.balance));
+  const maxBal = Math.max(0, ...cumulativePoints.map((p) => p.balance));
+  const spanBal = Math.max(60, maxBal - minBal);
+
+  const lineWidth = Math.max(
+    360,
+    leftPad + rightPad + Math.max(1, cumulativePoints.length - 1) * 56
+  );
+
+  const getLineY = (val: number) =>
+    topPad + usableHeight - ((val - minBal) / spanBal) * usableHeight;
+
+  const zeroY = getLineY(0);
+
+  const lineCoords = cumulativePoints.map((pt, idx) => {
+    const x =
+      cumulativePoints.length === 1
+        ? leftPad + (lineWidth - leftPad - rightPad) / 2
+        : leftPad +
+          (idx / (cumulativePoints.length - 1)) *
+            (lineWidth - leftPad - rightPad);
+    const y = getLineY(pt.balance);
+    return { ...pt, x, y };
+  });
+
+  const polylinePoints = lineCoords.map((p) => `${p.x},${p.y}`).join(' ');
+
+  return (
+    <section className="panel">
+      <div className="panel-heading">
+        <div>
+          <h3>Gráficos visuais do período</h3>
+          <p>
+            Comparativo diário contra a meta de {formatDuration(dailyGoalMinutes)} e evolução do saldo.
+          </p>
+        </div>
+      </div>
+
+      <div className="form-grid">
+        {/* BARRAS: HORAS TRABALHADAS VS META */}
+        <div className="panel" style={{ margin: 0 }}>
+          <div className="panel-heading">
+            <div>
+              <h3>Horas por dia vs. meta</h3>
+              <p>Linha tracejada indica a meta diária ({formatDuration(dailyGoalMinutes)}).</p>
+            </div>
+          </div>
+
+          <div style={{ overflowX: 'auto', width: '100%' }}>
+            <svg
+              width={svgBarWidth}
+              height={chartHeight}
+              role="img"
+              aria-label="Gráfico de horas trabalhadas por dia"
+              style={{ display: 'block', maxWidth: '100%' }}
+            >
+              {/* Linha da meta */}
+              <line
+                x1={leftPad - 6}
+                y1={goalY}
+                x2={svgBarWidth - rightPad}
+                y2={goalY}
+                stroke="#004d7c"
+                strokeWidth="1.5"
+                strokeDasharray="4 4"
+              />
+              <text
+                x={4}
+                y={goalY + 4}
+                fontSize="11"
+                fill="#004d7c"
+              >
+                Meta
+              </text>
+
+              {orderedEntries.map((entry, index) => {
+                const worked = entry.workedMinutes || 0;
+                const h = Math.max(
+                  2,
+                  (worked / maxMinutes) * usableHeight
+                );
+                const x = leftPad + index * (barWidth + barGap);
+                const y = topPad + usableHeight - h;
+                const hitGoal = worked >= dailyGoalMinutes;
+
+                return (
+                  <g key={entry.id}>
+                    <rect
+                      x={x}
+                      y={y}
+                      width={barWidth}
+                      height={h}
+                      rx={6}
+                      fill={hitGoal ? '#16a34a' : '#004d7c'}
+                    />
+                    <text
+                      x={x + barWidth / 2}
+                      y={chartHeight - 10}
+                      textAnchor="middle"
+                      fontSize="11"
+                      fill="#5f6368"
+                    >
+                      {formatShortDate(entry.workDate)}
+                    </text>
+                  </g>
+                );
+              })}
+            </svg>
+          </div>
+        </div>
+
+        {/* LINHA: EVOLUÇÃO DO SALDO NO PERÍODO */}
+        <div className="panel" style={{ margin: 0 }}>
+          <div className="panel-heading">
+            <div>
+              <h3>Evolução do saldo no período</h3>
+              <p>
+                Saldo acumulado no intervalo:{' '}
+                <strong
+                  className={
+                    cumulativePoints[cumulativePoints.length - 1]?.balance >= 0
+                      ? 'positive'
+                      : 'negative'
+                  }
+                >
+                  {formatSignedMinutes(
+                    cumulativePoints[cumulativePoints.length - 1]?.balance || 0
+                  )}
+                </strong>
+              </p>
+            </div>
+          </div>
+
+          <div style={{ overflowX: 'auto', width: '100%' }}>
+            <svg
+              width={lineWidth}
+              height={chartHeight}
+              role="img"
+              aria-label="Gráfico de evolução do banco de horas"
+              style={{ display: 'block', maxWidth: '100%' }}
+            >
+              {/* Linha zero */}
+              <line
+                x1={leftPad - 6}
+                y1={zeroY}
+                x2={lineWidth - rightPad}
+                y2={zeroY}
+                stroke="#9aa0a6"
+                strokeWidth="1"
+                strokeDasharray="3 3"
+              />
+              <text x={8} y={zeroY + 4} fontSize="11" fill="#5f6368">
+                00:00
+              </text>
+
+              {lineCoords.length > 1 && (
+                <polyline
+                  fill="none"
+                  stroke="#004d7c"
+                  strokeWidth="2.5"
+                  points={polylinePoints}
+                />
+              )}
+
+              {lineCoords.map((pt) => {
+                const isPos = pt.balance >= 0;
+                return (
+                  <g key={pt.id}>
+                    <circle
+                      cx={pt.x}
+                      cy={pt.y}
+                      r={5}
+                      fill={isPos ? '#16a34a' : '#dc2626'}
+                    />
+                    <text
+                      x={pt.x}
+                      y={chartHeight - 10}
+                      textAnchor="middle"
+                      fontSize="11"
+                      fill="#5f6368"
+                    >
+                      {formatShortDate(pt.date)}
+                    </text>
+                  </g>
+                );
+              })}
+            </svg>
+          </div>
+        </div>
+      </div>
+    </section>
+  );
 }
 
 function LayerTimeWorkspace() {
@@ -330,7 +593,7 @@ function LayerTimeWorkspace() {
   const [selectedMonth, setSelectedMonth] = useState(today.slice(0, 7));
 
   // ---------------------------------
-  // CADASTRO DE FUNCIONÁRIOS
+  // CADASTRO DE PERFIS
   // ---------------------------------
 
   const [empName, setEmpName] = useState('');
@@ -365,22 +628,6 @@ function LayerTimeWorkspace() {
     setEmpRole('');
     handleEnterProfile(newEmployee.id, 'dashboard');
     setLastActionMsg(`Perfil de ${newEmployee.name} criado e ativado`);
-  }
-
-  function handleDeleteEmployee(targetId: string) {
-    if (employees.length <= 1) {
-      alert('É necessário manter pelo menos um perfil de funcionário.');
-      return;
-    }
-
-    const remaining = employees.filter((item) => item.id !== targetId);
-    localStorage.removeItem(getEmployeeSnapshotKey(targetId));
-    setEmployees(remaining);
-
-    if (activeEmployeeId === targetId) {
-      handleEnterProfile(remaining[0].id, 'dashboard');
-    }
-    setLastActionMsg('Funcionário removido');
   }
 
   // ---------------------------------
@@ -906,7 +1153,7 @@ function LayerTimeWorkspace() {
   }
 
   // ---------------------------------
-  // NAVEGAÇÃO PRINCIPAL (APÓS ENTRAR NO PERFIL)
+  // NAVEGAÇÃO PRINCIPAL (SEM ABA FUNCIONÁRIOS INTERNA)
   // ---------------------------------
 
   const menu: { id: Tab; label: string; icon: string }[] = [
@@ -915,7 +1162,6 @@ function LayerTimeWorkspace() {
     { id: 'timebank', label: 'Tirar banco', icon: '✈' },
     { id: 'projects', label: 'Projetos', icon: '▦' },
     { id: 'reports', label: 'Relatórios', icon: '▤' },
-    { id: 'employees', label: 'Funcionários', icon: '◉' },
     { id: 'settings', label: 'Configurações', icon: '⚙' },
   ];
 
@@ -1956,13 +2202,13 @@ function LayerTimeWorkspace() {
             </>
           )}
 
-          {/* RELATÓRIOS */}
+          {/* RELATÓRIOS + GRÁFICOS */}
           {tab === 'reports' && (
             <>
               <section className="page-intro">
                 <span className="eyebrow">CONSULTAS • {activeEmployee?.name.toUpperCase()}</span>
                 <h1>Relatórios</h1>
-                <p>Consulte seus lançamentos e atividades por período.</p>
+                <p>Consulte seus lançamentos, gráficos e atividades por período.</p>
               </section>
 
               <section className="panel">
@@ -2011,6 +2257,11 @@ function LayerTimeWorkspace() {
                   </div>
                 </div>
               </section>
+
+              <ReportsCharts
+                entries={filteredEntries}
+                dailyGoalMinutes={effectiveSettings.dailyMinutes}
+              />
 
               <section className="panel">
                 <div className="panel-heading">
@@ -2125,251 +2376,6 @@ function LayerTimeWorkspace() {
                     </tbody>
                   </table>
                 </div>
-              </section>
-            </>
-          )}
-
-          {/* FUNCIONÁRIOS */}
-          {tab === 'employees' && (
-            <>
-              <section className="page-intro">
-                <span className="eyebrow">EQUIPE LAYER</span>
-                <h1>Funcionários e perfis</h1>
-                <p>
-                  Selecione um perfil para visualizar seu saldo de banco de horas, lançamentos e movimentações.
-                </p>
-              </section>
-
-              <section className="panel">
-                <div className="panel-heading">
-                  <div>
-                    <h3>Perfil ativo: {activeEmployee?.name}</h3>
-                    <p>
-                      {activeEmployee?.role} • Resumo detalhado do banco de horas deste perfil.
-                    </p>
-                  </div>
-
-                  <div className="backup-actions">
-                    <button
-                      type="button"
-                      className="btn btn-primary"
-                      onClick={() => setTab('register')}
-                    >
-                      + Lançar horas
-                    </button>
-                    <button
-                      type="button"
-                      className="btn btn-light"
-                      onClick={() => setTab('timebank')}
-                    >
-                      ✈ Tirar banco
-                    </button>
-                  </div>
-                </div>
-
-                <div className="stats-grid">
-                  <div className="stat-card highlight">
-                    <span className="stat-label">Banco de horas disponível</span>
-                    <strong
-                      className={
-                        activeProfileMetrics.balanceMinutes >= 0
-                          ? 'positive'
-                          : 'negative'
-                      }
-                    >
-                      {formatSignedMinutes(activeProfileMetrics.balanceMinutes)}
-                    </strong>
-                    <small>
-                      Equivale a{' '}
-                      {activeProfileMetrics.dailyMinutes > 0
-                        ? (
-                            Math.max(0, activeProfileMetrics.balanceMinutes) /
-                            activeProfileMetrics.dailyMinutes
-                          ).toFixed(1)
-                        : '0'}{' '}
-                      dia(s) de {formatDuration(activeProfileMetrics.dailyMinutes)}
-                    </small>
-                  </div>
-
-                  <div className="stat-card">
-                    <span className="stat-label">Total acumulado</span>
-                    <strong className="positive">
-                      +{formatDuration(activeProfileMetrics.earnedMinutes)}
-                    </strong>
-                    <small>Horas extras e créditos</small>
-                  </div>
-
-                  <div className="stat-card">
-                    <span className="stat-label">Total utilizado / descontado</span>
-                    <strong className="negative">
-                      -{formatDuration(activeProfileMetrics.usedMinutes)}
-                    </strong>
-                    <small>Retiradas de banco e horas faltantes</small>
-                  </div>
-
-                  <div className="stat-card">
-                    <span className="stat-label">Dias registrados</span>
-                    <strong>{activeProfileMetrics.entriesCount}</strong>
-                    <small>Lançamentos neste perfil</small>
-                  </div>
-                </div>
-
-                {activeProfileMetrics.recentMovements.length > 0 && (
-                  <div className="adjustment-list">
-                    {activeProfileMetrics.recentMovements.map((mov) => (
-                      <div className="adjustment-item" key={mov.id}>
-                        <div>
-                          <strong>{mov.label}</strong>
-                          <span>{formatDate(mov.date)}</span>
-                        </div>
-                        <strong
-                          className={mov.minutes >= 0 ? 'positive' : 'negative'}
-                        >
-                          {formatSignedMinutes(mov.minutes)}
-                        </strong>
-                        <span className="muted">Movimentação</span>
-                      </div>
-                    ))}
-                  </div>
-                )}
-              </section>
-
-              <section className="panel">
-                <div className="panel-heading">
-                  <div>
-                    <h3>Todos os perfis</h3>
-                    <p>Toque em um perfil para entrar e ver ou lançar as horas dele.</p>
-                  </div>
-                </div>
-
-                <div className="project-list">
-                  {employees.map((person) => {
-                    const isCurrent = person.id === activeEmployee?.id;
-                    const metrics = getEmployeeMetrics(person.id);
-
-                    return (
-                      <article className="project-card" key={person.id}>
-                        <div className="project-card-top">
-                          <div>
-                            <h3>{person.name}</h3>
-                            <p>{person.role}</p>
-                          </div>
-
-                          <span
-                            className={
-                              isCurrent ? 'badge badge-positive' : 'badge badge-primary'
-                            }
-                          >
-                            {isCurrent ? 'Perfil ativo' : 'Disponível'}
-                          </span>
-                        </div>
-
-                        <div className="project-metrics">
-                          <div>
-                            <span>Saldo de banco</span>
-                            <strong
-                              className={
-                                metrics.balanceMinutes >= 0 ? 'positive' : 'negative'
-                              }
-                            >
-                              {formatSignedMinutes(metrics.balanceMinutes)}
-                            </strong>
-                          </div>
-
-                          <div>
-                            <span>Dias equivalentes</span>
-                            <strong>
-                              {metrics.dailyMinutes > 0
-                                ? (
-                                    Math.max(0, metrics.balanceMinutes) /
-                                    metrics.dailyMinutes
-                                  ).toFixed(1)
-                                : '0'}{' '}
-                              dia(s)
-                            </strong>
-                          </div>
-
-                          <div>
-                            <span>Lançamentos</span>
-                            <strong>{metrics.entriesCount}</strong>
-                          </div>
-                        </div>
-
-                        <div className="project-card-footer" style={{ flexWrap: 'wrap', gap: '8px' }}>
-                          <div className="backup-actions">
-                            <button
-                              type="button"
-                              className="btn btn-primary btn-small"
-                              onClick={() => handleEnterProfile(person.id, 'dashboard')}
-                            >
-                              {isCurrent ? 'Perfil aberto' : 'Entrar no perfil'}
-                            </button>
-
-                            <button
-                              type="button"
-                              className="btn btn-light btn-small"
-                              onClick={() => handleEnterProfile(person.id, 'register')}
-                            >
-                              Lançar horas
-                            </button>
-                          </div>
-
-                          {employees.length > 1 && (
-                            <button
-                              type="button"
-                              className="btn btn-danger btn-small"
-                              onClick={() => {
-                                if (window.confirm(`Remover o perfil de "${person.name}"?`)) {
-                                  handleDeleteEmployee(person.id);
-                                }
-                              }}
-                            >
-                              Remover
-                            </button>
-                          )}
-                        </div>
-                      </article>
-                    );
-                  })}
-                </div>
-              </section>
-
-              <section className="panel">
-                <div className="panel-heading">
-                  <div>
-                    <h3>Cadastrar novo funcionário</h3>
-                    <p>Adicione um membro da equipe para ter seu próprio perfil e banco de horas.</p>
-                  </div>
-                </div>
-
-                <form onSubmit={handleCreateEmployee}>
-                  <div className="form-grid">
-                    <div className="field">
-                      <label>Nome do funcionário</label>
-                      <input
-                        required
-                        style={{ fontSize: '16px' }}
-                        value={empName}
-                        onChange={(event) => setEmpName(event.target.value)}
-                        placeholder="Ex.: Arthur Silva"
-                      />
-                    </div>
-
-                    <div className="field">
-                      <label>Cargo / Função (opcional)</label>
-                      <input
-                        style={{ fontSize: '16px' }}
-                        value={empRole}
-                        onChange={(event) => setEmpRole(event.target.value)}
-                        placeholder="Ex.: Desenvolvedor, Infraestrutura..."
-                      />
-                    </div>
-                  </div>
-
-                  <button type="submit" className="btn btn-primary">
-                    + Cadastrar e entrar no perfil
-                  </button>
-                </form>
               </section>
             </>
           )}
